@@ -868,7 +868,7 @@ rm(list=ls())
 
 # 1. 소스 로드
 source("00_packages.R")
-source("01_data_generator_beta_cos_edit.R")    
+source("01_data_generator.R")    
 source("02_algorithms_split.R")   
 source("03_metrics.R")
 
