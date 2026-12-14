@@ -1,0 +1,1096 @@
+## ─────────────────────────────────────────────────────────────────────────────
+## 00_packages.R: 라이브러리 로드 및 환경 설정
+## ─────────────────────────────────────────────────────────────────────────────
+
+# 1. CRAN 패키지 로드 및 설치 확인
+required_packages <- c(
+  "mgcv",         # GAM fitting
+  "energy",       # Distance Covariance
+  "foreach",      # Parallel loop 
+  "doParallel",   # Parallel backend 
+  "dplyr",        # Data manipulation
+  "igraph",       # Graph visualization & metrics
+  "MASS",         # Multivariate Normal
+  "clime",        # LiNGAM dependency
+  "gtools"        # Combinations
+)
+
+for (pkg in required_packages) {
+  if (!requireNamespace(pkg, quietly = TRUE)) {
+    install.packages(pkg)
+  }
+  library(pkg, character.only = TRUE)
+}
+
+# 2. Bioconductor/Github 패키지 (CAM, RBGL 등)
+if (!requireNamespace("CAM", quietly = TRUE)) {
+  # CAM 패키지 설치
+  install.packages("mboost")
+  packageurl <- "https://cran.r-project.org/src/contrib/Archive/CAM/CAM_1.0.tar.gz"
+  install.packages(packageurl, repos=NULL, type="source")
+  message("Warning: 'CAM' package is not installed. CAM comparison will be skipped.")
+} else {
+  library(CAM)
+}
+
+if (!requireNamespace("RBGL", quietly = TRUE)) {
+  if (!requireNamespace("BiocManager", quietly = TRUE)) install.packages("BiocManager")
+  BiocManager::install("RBGL")
+  library(RBGL)
+}
+
+# 3. 병렬 처리 설정 함수
+setup_parallel <- function(n_cores = NULL) {
+  if (is.null(n_cores)) {
+    n_cores <- parallel::detectCores() - 1
+  }
+  cl <- parallel::makeCluster(n_cores)
+  doParallel::registerDoParallel(cl)
+  message(sprintf("Parallel backend registered with %d cores.", n_cores))
+  return(cl)
+}
+
+# 4. 유틸리티 함수 (GAM Fit Counter)
+.gam_fit_counter   <- 0L
+.gam_fit_time_sec  <- 0
+
+## ─────────────────────────────────────────────────────────────────────────────
+## 01_data_generator.R: DAG 구조 생성 및 비선형 데이터 생성
+## ─────────────────────────────────────────────────────────────────────────────
+
+# 1. Sub-Gaussian Error Generator
+rnoise_beta_subg <- function(n, a = 0.5, b = 0.5) {
+  z <- rbeta(n, a, b)
+  # eps <- 2 * (z - 0.5)     # in [-1, 1], mean 0 for a=b
+  as.numeric(scale(z))   # Standardize
+}
+
+# 2. Graph Generator (Adjacency Matrix) 
+# graph_type: 1(Sparse star, din=1), 2(din=2), 3(din=3), 4(Tree), 5(Dense), 6(Random Sparse DAG (Erdős-Rényi))
+
+safe_sample <- function(x, size, replace = FALSE, prob = NULL) {
+  if (length(x) == 0) return(integer(0))
+  if (length(x) == 1) return(x)
+  sample(x, size = size, replace = replace, prob = prob)
+}
+
+Graph_Generator <- function(p, graph_type, beta_min = 0.5, beta_max = 1.5, seed = 1) {
+  set.seed(seed)
+  B <- matrix(0, p, p) # Weight Matrix
+  
+  # -------------------------------------------------------------
+  # Type 1: 계층적 방향성 트리 및 폴리트리 구조
+  # 공통 조상을 공유하는 우회 경로를 원천 차단하여 비선형 합성 누수를 방지함
+  # -------------------------------------------------------------
+  if (graph_type == 1) {
+    max_in <- 2
+    max_out <- 3
+    max_depth <- if (p <= 10) 3 else 4
+    
+    # 초기 루트 노드 개수 설정 및 고유 컴포넌트 ID 부여
+    num_roots <- max(2, floor(p / 4))
+    comp_id <- rep(0, p)
+    node_depth <- rep(1, p)
+    out_deg <- rep(0, p)
+    
+    for (r in 1:num_roots) {
+      comp_id[r] <- r
+    }
+    
+    for (i in (num_roots + 1):p) {
+      # 진출 차수 여유가 있고 최대 깊이 제한을 넘지 않는 선행 노드 탐색
+      valid_candidates <- which(out_deg[1:(i - 1)] < max_out & node_depth[1:(i - 1)] < max_depth)
+      
+      if (length(valid_candidates) == 0) {
+        valid_candidates <- which(out_deg[1:(i - 1)] < max_out)
+      }
+      
+      # 서로 다른 컴포넌트에 속한 부모가 2개 이상 존재할 때만 진입 차수 2를 허용
+      unique_comps <- unique(comp_id[valid_candidates])
+      can_have_two <- (length(unique_comps) >= 2) && (runif(1) < 0.4)
+      
+      if (!can_have_two) {
+        pa <- safe_sample(valid_candidates, size = 1)
+        B[i, pa] <- runif(1, beta_min, beta_max) * sample(c(-1, 1), 1)
+        out_deg[pa] <- out_deg[pa] + 1
+        comp_id[i] <- comp_id[pa]
+        node_depth[i] <- node_depth[pa] + 1
+      } else {
+        # 서로 조상이 겹치지 않는 두 개의 독립된 컴포넌트에서 각각 부모를 하나씩 추출
+        chosen_comps <- safe_sample(unique_comps, size = 2, replace = FALSE)
+        cand_1 <- valid_candidates[comp_id[valid_candidates] == chosen_comps[1]]
+        cand_2 <- valid_candidates[comp_id[valid_candidates] == chosen_comps[2]]
+        
+        p1 <- safe_sample(cand_1, size = 1)
+        p2 <- safe_sample(cand_2, size = 1)
+        pa <- c(p1, p2)
+        
+        for (p_node in pa) {
+          B[i, p_node] <- runif(1, beta_min, beta_max) * sample(c(-1, 1), 1)
+          out_deg[p_node] <- out_deg[p_node] + 1
+        }
+        
+        # 두 트리가 연결되었으므로 무방향 사이클 방지를 위해 컴포넌트 ID를 하나로 병합
+        merged_comp <- min(chosen_comps)
+        comp_id[comp_id %in% chosen_comps] <- merged_comp
+        comp_id[i] <- merged_comp
+        node_depth[i] <- max(node_depth[pa]) + 1
+      }
+    }
+  }
+  
+  # -------------------------------------------------------------
+  # Type 2: 독립 다중 허브 기반 모듈형 계층 네트워크
+  # 독립된 거시적 루트 허브들이 각자의 중간 매개 모듈을 형성한 뒤 최종 계층에서 결합함
+  # -------------------------------------------------------------
+  if (graph_type == 2) {
+    num_hubs <- if (p <= 10) 2 else max(3, floor(p / 5))
+    num_outcomes <- if (p <= 10) 2 else max(3, floor(p / 5))
+    num_mediators <- p - num_hubs - num_outcomes
+    
+    hub_nodes <- 1:num_hubs
+    mediator_nodes <- (num_hubs + 1):(num_hubs + num_mediators)
+    outcome_nodes <- (num_hubs + num_mediators + 1):p
+    
+    # 각 매개 노드를 독립된 루트 허브 모듈에 균등 배정하여 허브 간 자식 공유 차단
+    module_assign <- rep(1:num_hubs, length.out = num_mediators)
+    
+    for (idx in seq_along(mediator_nodes)) {
+      m_node <- mediator_nodes[idx]
+      assigned_hub <- hub_nodes[module_assign[idx]]
+      B[m_node, assigned_hub] <- runif(1, beta_min, beta_max) * sample(c(-1, 1), 1)
+    }
+    
+    # 최종 결과 노드는 서로 다른 모듈에 속한 매개 노드 2개를 부모로 선택
+    med_out_deg <- rep(0, p)
+    max_med_out <- 2
+    
+    for (o_node in outcome_nodes) {
+      available_meds <- mediator_nodes[med_out_deg[mediator_nodes] < max_med_out]
+      if (length(available_meds) < 2) available_meds <- mediator_nodes
+      
+      avail_modules <- unique(module_assign[match(available_meds, mediator_nodes)])
+      
+      if (length(avail_modules) >= 2) {
+        chosen_mods <- safe_sample(avail_modules, size = 2, replace = FALSE)
+        m_cand1 <- available_meds[module_assign[match(available_meds, mediator_nodes)] == chosen_mods[1]]
+        m_cand2 <- available_meds[module_assign[match(available_meds, mediator_nodes)] == chosen_mods[2]]
+        pa <- c(safe_sample(m_cand1, 1), safe_sample(m_cand2, 1))
+      } else {
+        pa <- safe_sample(available_meds, size = min(2, length(available_meds)), replace = FALSE)
+      }
+      
+      for (p_node in pa) {
+        B[o_node, p_node] <- runif(1, beta_min, beta_max) * sample(c(-1, 1), 1)
+        med_out_deg[p_node] <- med_out_deg[p_node] + 1
+      }
+    }
+  }
+  
+  # -------------------------------------------------------------
+  # Type 3: 근접 계층 제한 마르코프 피드포워드 네트워크
+  # 계층을 건너뛰는 스킵 엣지를 금지하고 직전 계층에서만 제한된 수의 부모를 선택함
+  # -------------------------------------------------------------
+  if (graph_type == 3) {
+    num_layers <- if (p <= 10) 3 else 4
+    layer_assign <- sort(rep(1:num_layers, length.out = p))
+    
+    max_in <- 2
+    max_out <- if (p <= 10) 2 else 3
+    out_deg <- rep(0, p)
+    used_pairs <- character(0)
+    
+    for (t in 2:num_layers) {
+      current_nodes <- which(layer_assign == t)
+      prev_nodes <- which(layer_assign == (t - 1))
+      
+      for (i in current_nodes) {
+        candidate_parents <- prev_nodes[out_deg[prev_nodes] < max_out]
+        if (length(candidate_parents) == 0) candidate_parents <- prev_nodes
+        
+        num_parents <- min(length(candidate_parents), sample(1:max_in, 1))
+        
+        if (num_parents == 1) {
+          pa <- safe_sample(candidate_parents, size = 1)
+        } else {
+          # 동일한 두 부모를 완전히 공유하는 쌍둥이 충돌 구조를 피하기 위해 중복 조합 확인
+          pa <- sort(safe_sample(candidate_parents, size = 2, replace = FALSE))
+          pair_key <- paste(pa, collapse = "_")
+          
+          if (pair_key %in% used_pairs && length(candidate_parents) > 2) {
+            alt_candidates <- setdiff(candidate_parents, pa[2])
+            pa <- sort(c(pa[1], safe_sample(alt_candidates, size = 1)))
+            pair_key <- paste(pa, collapse = "_")
+          }
+          used_pairs <- c(used_pairs, pair_key)
+        }
+        
+        for (p_node in pa) {
+          B[i, p_node] <- runif(1, beta_min, beta_max) * sample(c(-1, 1), 1)
+          out_deg[p_node] <- out_deg[p_node] + 1
+        }
+      }
+    }
+  }
+  
+  # Baseline: Sparse star (d_in=1)
+  if (graph_type == 7) {
+    k <- p - 1 - floor(log(p))
+    ch <- sample(2:p, k, replace = FALSE)
+    B[ch, 1] <- runif(k, beta_min, beta_max) * sample(c(-1, 1), k, replace = TRUE)
+  }
+  
+  
+  # Stress Test: Dense (d_in=2) 
+  if (graph_type == 9) {
+    B[c(2, 3), 1] <- runif(2, beta_min, beta_max) * sample(c(-1, 1), 2, replace = TRUE)
+    neighbors <- c(c(1, 1, 1), rep(0, p - 3))
+    
+    for (i in 4:p) {
+      prob_vec <- 4^neighbors
+      prob_vec[i:p] <- 0
+      if(sum(prob_vec) == 0) prob_vec[1:(i-1)] <- 1
+      
+      pa <- sample(1:p, size = 2, replace = FALSE, prob = prob_vec / sum(prob_vec))
+      B[i, pa] <- runif(2, beta_min, beta_max) * sample(c(-1, 1), 2, replace = TRUE)
+      neighbors[pa] <- neighbors[pa] + 1
+      neighbors[i] <- 2
+    }
+  }
+  
+  B2 <- 1 * (B != 0) # Adjacency Matrix (0/1)
+  return(list(B = B, B2 = B2))
+}
+
+# 3. Topological Sort Helper 
+prepare_structure_from_gen <- function(gen) {
+  B <- as.matrix(gen$B)
+  p <- ncol(B)
+  B2 <- 1 * (B != 0)
+  
+  if (all(B2[upper.tri(B2)] == 0)) {
+    topo <- seq_len(p)
+  } else {
+    indeg <- rowSums(B2)
+    topo <- integer(0)
+    S <- which(indeg == 0)
+    
+    # Kahn's Algorithm logic
+    temp_B2 <- B2 
+    while (length(S) > 0) {
+      v <- S[1]; S <- S[-1]
+      topo <- c(topo, v)
+      ch <- which(temp_B2[, v] == 1)
+      if (length(ch) > 0) {
+        indeg[ch] <- indeg[ch] - 1
+        temp_B2[ch, v] <- 0L
+        newly <- setdiff(which(indeg == 0L), c(topo, S)) # S에 이미 있는 노드가 중복 추가되지 않도록 setdiff 처리 필요
+        S <- c(S, newly) 
+      }
+    }
+    if (length(topo) != p) stop("Cycle detected or topological sort failed.")
+  }
+  list(B2 = B2, topo = topo)
+}
+
+# 4. Nonlinear Data Generation
+generate_nonlinear_data <- function(n, p, graph_type, error_type = "sub_gaussian", 
+                                    func_type = "cos", graph_seed = 1, data_seed = 2,
+                                    beta_min = 1.0, beta_max = 2.0) {
+  
+  # 1) 그래프 구조 생성 (graph_seed 사용)
+  gen <- Graph_Generator(p, graph_type, beta_min = beta_min, beta_max = beta_max, seed = graph_seed)
+  st <- prepare_structure_from_gen(gen)
+  B2 <- st$B2
+  topo <- st$topo
+  
+  # 2) 함수 정의
+  fdict <- list(
+    sin     = function(x) 2 * sin(x),
+    cos     = function(x) cos(1.5 * x + 0.8), 
+    cos_sym = function(x) cos(2 * x), # 기존 함수 백업용
+    tanh    = function(x) tanh(x),
+    sq      = function(x) x^2,
+    cube    = function(x) x^3,
+    lin     = function(x) x
+  )
+
+  # 3) 데이터 생성
+  set.seed(data_seed + 1000)
+  X <- matrix(0, n, p)
+  func_mat <- matrix("", p, p)
+  
+  # 간선별 함수 사전 배정: mix일 때 lin과 cos가 최소 1개씩 포함되도록 보장
+  edge_idx <- which(B2 == 1, arr.ind = TRUE)
+  n_edges <- nrow(edge_idx)
+  
+  if (n_edges > 0) {
+    if (func_type == "mix") {
+      if (n_edges >= 2) {
+        repeat {
+          f_vec <- sample(c("lin", "cos"), size = n_edges, replace = TRUE)
+          if (length(unique(f_vec)) == 2) break
+        }
+      } else {
+        f_vec <- sample(c("lin", "cos"), size = n_edges, replace = TRUE)
+      }
+      func_mat[edge_idx] <- f_vec
+    } else {
+      func_mat[edge_idx] <- func_type
+    }
+  }
+  
+  for (j in topo) {
+    pa <- which(B2[j, ] == 1)
+    
+    # Error 생성: 평균 0, 분산 1
+    if (error_type == "gaussian") {
+      eps <- rnorm(n)
+    } else {
+      eps <- rnoise_beta_subg(n)
+    }
+    
+    if (length(pa) == 0) {
+      X[, j] <- eps
+    } else {
+      # 부모 노드들의 영향 합산
+      vals <- sapply(pa, function(k) {
+        fname <- func_mat[j, k]
+        g <- fdict[[fname]]
+        
+        w <- runif(1, beta_min, beta_max) * sample(c(-1, 1), 1)
+        w * as.numeric(scale(g(X[, k])))
+      })
+      
+      if (length(pa) == 1) {
+        X[, j] <- scale(vals + eps)
+      } else {
+        X[, j] <- scale(rowSums(vals) + eps)
+      }
+    }
+  }
+  
+  # 최종 스케일링
+  X <- apply(X, 2, function(col) (col - mean(col)) / sd(col))
+  
+  n_lin <- sum(func_mat == "lin")
+  n_cos <- sum(func_mat == "cos")
+  
+  return(list(
+    X = X, True_B = gen$B, True_Adj = gen$B2, Topo = topo,
+    Func_Mat = func_mat, n_lin = n_lin, n_cos = n_cos
+  ))
+}
+
+get_graph_info <- function(B2) {
+  p <- ncol(B2)
+  # 주의: B2[i, j] = 1은 j가 i의 부모라는 의미이므로, rowSums가 in-degree임
+  indegrees <- rowSums(B2)
+  max_indegree <- max(indegrees)
+  
+  # Layer(Depth) 계산: In-degree가 0인 노드부터 깎아내려가는 방식
+  layers <- numeric(p)
+  current_layer <- 1
+  active_nodes <- which(indegrees == 0)
+  temp_B2 <- B2
+  
+  while(length(active_nodes) > 0) {
+    layers[active_nodes] <- current_layer
+    next_nodes <- c()
+    for (v in active_nodes) {
+      # v를 부모로 가지는 자식 노드들 찾기
+      ch <- which(temp_B2[, v] == 1)
+      if (length(ch) > 0) {
+        indegrees[ch] <- indegrees[ch] - 1
+        temp_B2[ch, v] <- 0
+        next_nodes <- c(next_nodes, ch[indegrees[ch] == 0])
+      }
+    }
+    active_nodes <- unique(next_nodes)
+    current_layer <- current_layer + 1
+  }
+  
+  total_layers <- max(layers)
+  
+  return(list(max_indegree = max_indegree, total_layers = total_layers))
+}
+
+# [추가] 2. DAG 시각화 및 PNG 저장 함수
+save_graph_plot <- function(B2, file_name, title_text) {
+  if (!requireNamespace("igraph", quietly = TRUE)) install.packages("igraph")
+  
+  g <- igraph::graph_from_adjacency_matrix(t(B2), mode = "directed", diag = FALSE)
+  
+  # 1. 캔버스 크기 대폭 확대 (800 -> 1600)
+  png(file_name, width = 1600, height = 1600, res = 150)
+  
+  # 2. 여백(Margin) 확보
+  par(mar = c(2, 2, 4, 2))
+  
+  plot(g, main = title_text, 
+       # 3. 노드 및 화살표 크기 축소하여 겹침 방지
+       vertex.size = 8,                 # 기존 15에서 8로 축소
+       vertex.label.cex = 0.7,          # 라벨 텍스트 크기 조정
+       vertex.label.color = "black",
+       vertex.color = "lightblue",
+       vertex.frame.color = "gray30",
+       
+       # 4. 엣지(선) 가시성 확보
+       edge.arrow.size = 0.2,           # 기존 0.5에서 0.2로 축소
+       edge.width = 0.7,                # 선 굵기를 얇게 조절
+       edge.color = "gray50",           # 짙은 검정 대신 회색으로 처리하여 덜 복잡하게 함
+       
+       # 레이아웃: 계층형 구조 유지
+       layout = igraph::layout_with_sugiyama(g)$layout)
+  
+  dev.off()
+}
+
+reset_gam_fit_counter <- function() {
+  .gam_fit_counter  <<- 0L
+  .gam_fit_time_sec <<- 0
+}
+
+## ─────────────────────────────────────────────────────────────────────────────
+## 02_algorithms_split.R
+## ─────────────────────────────────────────────────────────────────────────────
+
+# [Part A] Helper 함수들 (캐시, 잔차 계산 등)
+
+# 1. p-value 캐시 환경 및 함수 (Pruning 용)
+.pv_cache <- new.env(parent = emptyenv())
+
+clear_pv_cache <- function() {
+  if (exists(".pv_cache", envir = globalenv())) {
+    env <- get(".pv_cache", envir = globalenv())
+    rm(list = ls(envir = env), envir = env)
+  }
+  invisible(TRUE)
+}
+
+# 순열 검정 기반 p-value 계산 함수
+pv_dcor <- function(u, v, R = 199) {
+  if (!requireNamespace("digest", quietly = TRUE)) {
+    return(energy::dcor.test(u, v, R = R)$p.value)
+  }
+  if (!exists(".pv_cache", envir = globalenv())) {
+    assign(".pv_cache", new.env(parent = emptyenv()), envir = globalenv())
+  }
+  res_cache <- get(".pv_cache", envir = globalenv())
+  hu <- digest::digest(u); hv <- digest::digest(v)
+  key <- if (hu < hv) paste0(hu, "_", hv, "_R", R) else paste0(hv, "_", hu, "_R", R)
+  
+  if (exists(key, envir = res_cache, inherits = FALSE)) return(get(key, envir = res_cache))
+  
+  # 순열 검정 수행 (R=199 횟수 설정)
+  val <- tryCatch({
+    energy::dcor.test(u, v, R = R)$p.value
+  }, error = function(e) {
+    # 예외 발생 시 안전장치로 dcorT.test 백업
+    energy::dcorT.test(u, v)$p.value
+  })
+  
+  assign(key, val, envir = res_cache)
+  return(val)
+}
+
+# 2. dCor 통계량 자체 캐시 및 함수 (Ordering 스코어 계산 용)
+.dcor_cache <- new.env(parent = emptyenv())
+
+clear_dcor_cache <- function() {
+  if (exists(".dcor_cache", envir = globalenv())) {
+    env <- get(".dcor_cache", envir = globalenv())
+    rm(list = ls(envir = env), envir = env)
+  }
+  invisible(TRUE)
+}
+dcor_val <- function(u, v) {
+  if (!requireNamespace("digest", quietly = TRUE)) {
+    return(energy::dcor(u, v))
+  }
+  if (!exists(".dcor_cache", envir = globalenv())) {
+    assign(".dcor_cache", new.env(parent = emptyenv()), envir = globalenv())
+  }
+  res_cache <- get(".dcor_cache", envir = globalenv())
+  hu <- digest::digest(u); hv <- digest::digest(v)
+  key <- if (hu < hv) paste0(hu, "_", hv) else paste0(hv, "_", hu)
+  
+  if (exists(key, envir = res_cache, inherits = FALSE)) return(get(key, envir = res_cache))
+  
+  val <- energy::dcor(u, v)
+  assign(key, val, envir = res_cache)
+  return(val)
+}
+
+# 3. GAM 잔차 캐시 및 계산 함수
+.resid_cache <- new.env(parent = emptyenv())
+
+clear_resid_cache <- function() {
+  if (length(ls(envir = .resid_cache))) {
+    rm(list = ls(envir = .resid_cache), envir = .resid_cache)
+  }
+  invisible(TRUE)
+}
+
+.key_jC <- function(j, C) {
+  if (length(C) == 0) return(paste0(j, "|"))
+  paste0(j, "|", paste(sort(C), collapse = ","))
+}
+
+gam_residual <- function(y, Xdf, k = 5, bs = 'cr', gamma = 1, select = FALSE){
+  y <- as.numeric(y)
+  if (is.null(Xdf) || ncol(Xdf) == 0) {
+    sd_y <- sd(y)
+    if (is.na(sd_y) || sd_y < 1e-10) return(rep(0, length(y)))
+    return(y - mean(y))
+  }
+  
+  dat <- data.frame(y = y, Xdf)
+  predictor_names <- paste0("V", 1:ncol(Xdf))
+  colnames(dat) <- c("y", predictor_names)
+  
+  terms <- c()
+  for (pname in predictor_names) {
+    n_unique <- length(unique(dat[[pname]]))
+    n_sample_limit <- floor(nrow(dat)/ncol(Xdf)) - 1
+    safe_k <- min(k, n_unique - 1, n_sample_limit)
+    if (safe_k < 3) safe_k <- 3
+    terms <- c(terms, sprintf("s(%s, k=%d, bs='%s')", pname, safe_k, bs))
+  }
+  
+  rhs <- paste(terms, collapse = " + ")
+  fml <- as.formula(paste("y ~", rhs))
+  
+  fit <- tryCatch({
+    mgcv::gam(formula = fml, data = dat, method = "REML", 
+              optimizer = c("outer", "newton"), 
+              select = select, gamma = gamma)
+  }, error = function(e) {
+    tryCatch({
+      mgcv::gam(formula = fml, data = dat, method = "REML",
+                optimizer = "efs", select = select, gamma = gamma)
+    }, error = function(e2) { return(NULL) })
+  })
+  
+  if (!is.null(fit) && inherits(fit, "gam")) {
+    res <- as.numeric(residuals(fit, type = "response"))
+    sd_res <- sd(res)
+    if (is.na(sd_res) || sd_res < 1e-10) return(rep(0, length(res)))
+    return(res - mean(res)) # 분산 보존을 위해 표준편차 나누기(scale) 제거
+  } else {
+    sd_y <- sd(y)
+    if (is.na(sd_y) || sd_y < 1e-10) return(rep(0, length(y)))
+    return(y - mean(y))
+  }
+}
+
+gam_residual_matrix <- function(Ymat, Xdf, k = 5, bs = 'cr', gamma = 1){
+  Ymat <- as.matrix(Ymat)
+  out <- sapply(1:ncol(Ymat), function(j) gam_residual(Ymat[, j], Xdf, k = k, bs = bs, gamma = gamma))
+  if (is.null(dim(out))) out <- matrix(out, ncol = 1)
+  out
+}
+
+get_resid_gam <- function(j, C, X, k = 5, bs = 'cr', gamma = 1){  
+  key <- .key_jC(j, C)
+  if (exists(key, envir = .resid_cache, inherits = FALSE)) {
+    return(get(key, envir = .resid_cache, inherits = FALSE))
+  }
+  Xdf_C <- if (length(C) == 0) NULL else as.data.frame(X[, C, drop = FALSE])
+  r <- gam_residual(X[, j], Xdf_C, k = k, bs = bs, gamma = gamma)
+  assign(key, r, envir = .resid_cache)
+  r
+}
+
+get_resid_gam_matrix <- function(Jset, C, X, k = 5, bs = 'cr', gamma = 1){
+  Jset <- as.integer(Jset)
+  out <- sapply(Jset, function(j) get_resid_gam(j, C, X, k = k, bs = bs, gamma = gamma))
+  if (is.null(dim(out))) out <- matrix(out, ncol = 1)
+  out
+}
+
+cal_score_gam <- function(j, X, preced, Cset, eval_nodes, k = 5, bs = 'cr', gamma = 1){
+  xj_C <- get_resid_gam(j, Cset, X, k = k, bs = bs, gamma = gamma)
+  
+  score1 <- 0
+  if (!is.null(preced) && ncol(preced) > 0) {
+    s1_vals <- apply(preced, 2, function(f) dcor_val(xj_C, f))
+    score1 <- max(s1_vals)
+  }
+  
+  score2 <- 0
+  l_nodes <- eval_nodes 
+  if (length(l_nodes) > 0) {
+    C_union_j <- unique(c(Cset, j))
+    xl_C <- get_resid_gam_matrix(l_nodes, C_union_j, X, k = k, bs = bs, gamma = gamma)
+    s2_vals <- apply(xl_C, 2, function(col) dcor_val(xj_C, col))
+    score2 <- max(s2_vals)
+  }
+  
+  return(max(score1, score2))
+}
+
+# [Part B - Split Version] 데이터 분할 기반 GAM-OptLiNGAM
+
+OptLiNGAM_Algorithm_GAM_Split <- function(data_search, data_prune, 
+                                          alpha_prune = 0.05, eta_n = 0.02, theta_n = 0.03, 
+                                          tau_n = 0.05, var_screen_mode = c("tau", "ftest"),
+                                          k = 5, bs = 'cr', gamma = 1, q_max = 3, debug_log_path = NULL){
+  var_screen_mode <- match.arg(var_screen_mode)
+  clear_pv_cache()
+  clear_resid_cache()
+  clear_dcor_cache()
+  
+  # 탐색용 데이터
+  X_search <- as.matrix(data_search)
+  X_search <- apply(X_search, 2, function(x) (x - mean(x))/sd(x))
+  p <- ncol(X_search)
+  
+  # 가지치기용 데이터
+  X_prune <- as.matrix(data_prune)
+  X_prune <- apply(X_prune, 2, function(x) (x - mean(x))/sd(x))
+  
+  cut_logs <- list() 
+  ref_C_list <- NULL 
+  
+  # ==========================================================================
+  # [Step 1] 탐색 단계 - Pass 1, Pass 2 및 모든 층위에서 X_search 캐시 유지
+  # ==========================================================================
+  for (pass in 1:2) {
+    RemNodes <- 1:p        
+    S <- integer(0)        
+    C_opt_list <- vector("list", p)
+    layer_idx <- 1
+    
+    while (length(RemNodes) > 0) {
+      m <- length(RemNodes)
+      s_j_min <- numeric(m)
+      best_C_list <- vector("list", m)
+      
+      for (idx_j in 1:m) {
+        j <- RemNodes[idx_j]
+        max_q <- min(q_max, length(S))
+        candidate_scores <- numeric(max_q + 1)
+        best_C_for_q <- vector("list", max_q + 1)
+        
+        for (q in 0:max_q) {
+          subset_q <- if (q == 0) matrix(integer(0), nrow = 0, ncol = 1) else combn(length(S), q, simplify = TRUE)
+          min_s <- Inf
+          best_c <- integer(0)
+          
+          for (i in 1:ncol(subset_q)) {
+            C <- if (q == 0) integer(0) else S[subset_q[, i]]
+            preced <- if (length(S) == 0) NULL else as.matrix(X_search[, S, drop = FALSE])
+            
+            # --- Empirical Safe Set 판별 ---
+            eval_nodes <- setdiff(RemNodes, j)
+            if (pass == 2 && length(eval_nodes) > 0) {
+              safe_nodes <- integer(0)
+              for (l in eval_nodes) {
+                D <- unique(c(C, j))
+                resid_D <- get_resid_gam(l, D, X_search, k = k, bs = bs, gamma = gamma)
+                
+                ref_parents <- ref_C_list[[l]]
+                resid_ref <- if (length(ref_parents) == 0) X_search[, l] else get_resid_gam(l, ref_parents, X_search, k = k, bs = bs, gamma = gamma)
+                
+                var_D <- var(resid_D)
+                var_ref <- var(resid_ref)
+                
+                if (var_screen_mode == "tau") {
+                  if (var_D - var_ref <= tau_n) safe_nodes <- c(safe_nodes, l)
+                } else {
+                  if (var_D <= var_ref + 1e-8) {
+                    safe_nodes <- c(safe_nodes, l)
+                  } else if (var_D > 1e-10 && var_ref > 1e-10) {
+                    pval_var <- stats::var.test(resid_D, resid_ref, alternative = "greater")$p.value
+                    if (pval_var > 0.05) safe_nodes <- c(safe_nodes, l)
+                  } else {
+                    safe_nodes <- c(safe_nodes, l)
+                  }
+                }
+              }
+              eval_nodes <- safe_nodes
+            }
+            
+            s_val <- cal_score_gam(j, X_search, preced, Cset = C, eval_nodes = eval_nodes, k = k, bs = bs, gamma = gamma)
+            if (s_val < min_s) {
+              min_s <- s_val
+              best_c <- C
+            }
+          }
+          candidate_scores[q + 1] <- min_s
+          best_C_for_q[[q + 1]] <- best_c
+        }
+        
+        global_min_s <- min(candidate_scores)
+        q_star_idx <- which(candidate_scores <= global_min_s + eta_n)[1]
+        s_j_min[idx_j] <- candidate_scores[q_star_idx]
+        best_C_list[[idx_j]] <- best_C_for_q[[q_star_idx]]
+      }
+      
+      if (m == 1) {
+        sole_node <- RemNodes[1]
+        C_opt_list[[sole_node]] <- best_C_list[[1]]
+        S <- c(S, sole_node)
+        RemNodes <- integer(0)
+        break
+      }
+      
+      s_sorted <- sort(s_j_min)
+      order_idx <- order(s_j_min)
+      gaps <- diff(s_sorted)
+      
+      gap_exceed_idx <- which(gaps > theta_n)
+      if (length(gap_exceed_idx) > 0) {
+        i_star <- gap_exceed_idx[1]
+      } else {
+        i_star <- length(s_sorted)
+      }
+      
+      cut_indices <- order_idx[1:i_star]
+      for (i_cut in seq_along(cut_indices)) {
+        curr_node <- RemNodes[cut_indices[i_cut]]
+        C_opt_list[[curr_node]] <- best_C_list[[cut_indices[i_cut]]]
+      }
+      
+      A_t <- RemNodes[cut_indices]
+      S <- c(S, A_t)
+      RemNodes <- setdiff(RemNodes, A_t)
+      
+      # [수정됨] 층위 간 및 Pass 1-2 간 캐시 재사용을 위해 이곳의 캐시 초기화를 제거함
+      layer_idx <- layer_idx + 1
+    }
+    
+    if (pass == 1) {
+      ref_C_list <- C_opt_list
+      ref_S <- S  
+    }
+  }
+  
+  unpruned_adj <- matrix(0, p, p)
+  for (child in 1:p) {
+    candidates <- C_opt_list[[child]]
+    if (length(candidates) > 0) unpruned_adj[child, candidates] <- 1
+  }
+  
+  # ==========================================================================
+  # [Step 2] 가지치기 단계 - X_search 잔차 누수 방지 및 메모리 회수
+  # ==========================================================================
+  clear_resid_cache()
+  clear_dcor_cache()
+  gc()
+  
+  adj_mat <- matrix(0, p, p)
+  for (child in 1:p) {
+    candidates <- C_opt_list[[child]]
+    if (length(candidates) > 0) {
+      for (k_parent in candidates) {
+        test_parents <- setdiff(candidates, k_parent)
+        resid <- if (length(test_parents) == 0) X_prune[, child] else get_resid_gam(child, test_parents, X_prune, k = k, bs = bs, gamma = gamma)
+        p_val <- pv_dcor(resid, X_prune[, k_parent])
+        if (p_val < alpha_prune) {
+          adj_mat[child, k_parent] <- 1
+        }
+      }
+    }
+  }
+  
+  list(DAG = adj_mat, Unpruned_DAG = unpruned_adj, Ordering = S, Cut_log = cut_logs)
+}
+
+# Split 버전 래퍼(Wrapper) 함수
+run_gam_optlingam_split <- function(X_search, X_prune, alpha_prune = 0.05, eta_n = 0.02, 
+                                    theta_n = 0.03, tau_n = 0.05, var_screen_mode = "tau",
+                                    k = 5, bs = 'cr', gamma = 1, q_max = 3, debug_log_path = NULL) {
+  res <- OptLiNGAM_Algorithm_GAM_Split(
+    data_search = X_search, data_prune = X_prune, 
+    alpha_prune = alpha_prune, eta_n = eta_n, theta_n = theta_n, 
+    tau_n = tau_n, var_screen_mode = var_screen_mode,
+    k = k, bs = bs, gamma = gamma, q_max = q_max, debug_log_path = debug_log_path
+  )
+  return(list(DAG = res$DAG, Unpruned_DAG = res$Unpruned_DAG, Ordering = res$Ordering, Cut_log = res$Cut_log))
+}
+
+## ─────────────────────────────────────────────────────────────────────────────
+## 03_metrics.R: 성능 평가 지표 계산
+## ─────────────────────────────────────────────────────────────────────────────
+
+calculate_metrics <- function(true_adj, est_adj) {
+  # 1. Binary 변환 (혹시 모를 가중치 제거)
+  true_bin <- 1 * (true_adj != 0)
+  est_bin  <- 1 * (est_adj != 0)
+  
+  p <- ncol(true_bin)
+  
+  # 2. Confusion Matrix 요소 계산
+  diag(true_bin) <- 0
+  diag(est_bin)  <- 0
+  
+  TP <- sum((true_bin == 1) & (est_bin == 1))
+  TN <- sum((true_bin == 0) & (est_bin == 0))
+  FP <- sum((true_bin == 0) & (est_bin == 1))
+  FN <- sum((true_bin == 1) & (est_bin == 0))
+  
+  # 3. 주요 지표
+  # Hamming Distance
+  HD <- FP + FN
+  
+  # Precision & Recall
+  Precision <- if ((TP + FP) > 0) TP / (TP + FP) else 0
+  Recall    <- if ((TP + FN) > 0) TP / (TP + FN) else 0
+  
+  # F1 Score
+  F1 <- if ((Precision + Recall) > 0) 2 * (Precision * Recall) / (Precision + Recall) else 0
+  
+  # MCC (Matthews Correlation Coefficient)
+  numerator <- (TP * TN) - (FP * FN)
+  denominator <- sqrt(as.numeric((TP + FP)) * (TP + FN) * (TN + FP) * (TN + FN))
+  MCC <- if (denominator > 0) numerator / denominator else 0
+  
+  # 4. Exact Recovery 
+  Is_Recovered <- if (HD == 0) 1 else 0
+  
+  return(list(
+    FP = FP, FN = FN,
+    HD = HD,
+    Precision = Precision,
+    Recall = Recall,
+    F1 = F1,
+    MCC = MCC,
+    Is_Recovered = Is_Recovered
+  ))
+}
+
+## ─────────────────────────────────────────────────────────────────────────────
+## 04_simulation_split.R: 데이터 분할(Split) 기반 메인 시뮬레이션 드라이버
+## ─────────────────────────────────────────────────────────────────────────────
+rm(list=ls())
+
+# 1. 소스 로드
+source("00_packages.R")
+source("01_data_generator_beta_cos_edit.R")    
+source("02_algorithms_split.R")   
+source("03_metrics.R")
+
+library(dplyr) 
+
+# [시간 측정 시작]
+total_start_time <- proc.time()
+cat("Simulation started at:", format(Sys.time(), "%H:%M:%S"), "\n")
+
+# 2. 병렬 환경 설정 
+cl <- setup_parallel(n_cores = 23) 
+
+# 3. 워커 노드로 보낼 함수 리스트 
+optlingam_funcs <- c(
+  "run_gam_optlingam_split", "OptLiNGAM_Algorithm_GAM_Split",
+  "cal_score_gam", 
+  "get_resid_gam", "get_resid_gam_matrix",
+  "gam_residual", "gam_residual_matrix",
+  "pv_dcor", "dcor_val",
+  ".resid_cache", ".pv_cache", ".dcor_cache", ".key_jC",
+  "clear_resid_cache", "clear_pv_cache", "clear_dcor_cache",
+  "generate_nonlinear_data", "Graph_Generator", 
+  "prepare_structure_from_gen", "rnoise_beta_subg",
+  "calculate_metrics"
+)
+
+# 4. 시뮬레이션 설정 (Grid)
+sim300_grid <- expand.grid(
+  today = '2026.1123',
+  n = 300,
+  p = 20,
+  graph_type = 1,  q_max = 2,
+  fix_graph = FALSE,
+  error_type = "sub_gaussian",
+  func_type = "cos_sym",
+  algo = "GAM_OptLiNGAM",
+  alpha_prune = 0.08,
+  eta_n = 0.014,
+  theta_n = 0.012,
+  tau_n = 0.040,
+  k = 4,
+  th_val = NA,
+  stringsAsFactors = FALSE
+)
+sim500_grid <- expand.grid(
+  today = '2026.1123',
+  n = 500,
+  p = 20,
+  graph_type = 9,  q_max = 2,
+  fix_graph = FALSE,
+  error_type = "sub_gaussian",
+  func_type = "mix",
+  algo = "GAM_OptLiNGAM",
+  alpha_prune = 0.05,
+  eta_n = 0.01,
+  theta_n = 0.008,
+  tau_n = 0.030,
+  k = 4,
+  th_val = NA,
+  stringsAsFactors = FALSE
+)
+sim1000_grid <- expand.grid(
+  today = '2026.1123',
+  n = 1000,
+  p = 20,
+  graph_type = 9,  q_max = 2,
+  fix_graph = FALSE,
+  error_type = "sub_gaussian",
+  func_type = "mix",
+  algo = "GAM_OptLiNGAM",
+  alpha_prune = 0.05,
+  eta_n = 0.01,
+  theta_n = 0.005,
+  tau_n = 0.015,
+  k = 5,
+  th_val = NA,
+  stringsAsFactors = FALSE
+)
+sim_grid <- rbind(sim300_grid,sim500_grid,sim1000_grid)
+
+R <- 20
+BATCH_OFFSET <- 0
+
+print("Starting Parallel Simulation...")
+dir.create("est_graphs", showWarnings = FALSE)
+
+# 5. 시뮬레이션 실행
+results_df <- foreach(i = 1:nrow(sim_grid), .combine = rbind, 
+                      .packages = c("mgcv", "energy", "pcalg", "CAM", "dplyr", "digest", "mboost", "glmnet"),
+                      .export = optlingam_funcs) %:%
+  foreach(r = 1:R, .combine = rbind) %dopar% {
+    
+    cfg <- sim_grid[i, ]
+    current_data_seed <- 1000 + (r + BATCH_OFFSET)
+    
+    if (cfg$fix_graph) {
+      current_graph_seed <- 4
+    } else {
+      current_graph_seed <- cfg$graph_type * 10000 + cfg$p * 100 + (r + BATCH_OFFSET) + 9999
+    }
+    
+    # [데이터 생성]
+    data_obj <- generate_nonlinear_data(
+      n = cfg$n, p = cfg$p, graph_type = cfg$graph_type, 
+      error_type = cfg$error_type, func_type = cfg$func_type,
+      graph_seed = current_graph_seed, 
+      data_seed = current_data_seed
+    )
+    
+    X <- data_obj$X
+    true_adj <- data_obj$True_Adj 
+    
+    # -------------------------------------------------------------
+    # [Sample Splitting]
+    # -------------------------------------------------------------
+    # n_search <- floor(cfg$n / 2)   # 5:5 비율
+    n_search <- floor(cfg$n * 0.6)   # 6:4 비율
+    # n_search <- floor(cfg$n * 0.7)   # 7:3 비율
+    X_search <- X[1:n_search, , drop = FALSE]
+    X_prune  <- X[(n_search + 1):cfg$n, , drop = FALSE]
+    
+    iter_start <- proc.time()[3]
+    
+    debug_name <- sprintf("est_graphs/debug_algo%s_split_n%d_p%d_graph%d_grid%d_iter%d.rds",
+                          cfg$algo, cfg$n, cfg$p, cfg$graph_type, i, r + BATCH_OFFSET)
+    
+    est_res <- tryCatch({
+      run_gam_optlingam_split(
+        X_search = X_search, 
+        X_prune = X_prune,
+        alpha_prune = cfg$alpha_prune, 
+        eta_n = cfg$eta_n, 
+        theta_n = cfg$theta_n,     
+        tau_n = cfg$tau_n,
+        var_screen_mode = "tau",
+        k = cfg$k, 
+        q_max = cfg$q_max,
+        debug_log_path = debug_name
+      )
+    }, error = function(e) {
+      cat(paste0("\n[ERROR] Algo: ", cfg$algo, " / Func: ", cfg$func_type, 
+                 " / Iter: ", r, "\nMsg: ", e$message, "\n"))
+      return(list(DAG = matrix(0, cfg$p, cfg$p), Unpruned_DAG = matrix(0, cfg$p, cfg$p), Cut_log = NULL))
+    })
+    
+    est_adj <- est_res$DAG
+    unpruned_adj <- est_res$Unpruned_DAG 
+    cut_logs <- est_res$Cut_log
+    
+    save_filename <- sprintf("est_graphs/est_adj_algo%s_split_n%d_p%d_graph%d_grid%d_iter%d.rds", 
+                             cfg$algo, cfg$n, cfg$p, cfg$graph_type, i, r + BATCH_OFFSET)
+    
+    # 디버그 로그가 포함된 최종 객체 저장
+    # saveRDS(list(True = true_adj, Est = est_adj, Unpruned = unpruned_adj, Cut_log = cut_logs), file = save_filename)
+    
+    iter_elapsed <- proc.time()[3] - iter_start
+    
+    met <- calculate_metrics(true_adj, est_adj)
+    g_info_iter <- get_graph_info(true_adj)
+    
+    data.frame(
+      n = cfg$n, p = cfg$p, graph_type = cfg$graph_type, q_max = cfg$q_max,
+      error_type = cfg$error_type, func_type = cfg$func_type,
+      algo = cfg$algo, iter = r + BATCH_OFFSET,
+      FP = met$FP, FN = met$FN,
+      HD = met$HD, MCC = met$MCC, 
+      Precision = met$Precision, Recall = met$Recall,
+      Is_Recovered = met$Is_Recovered, 
+      Time = iter_elapsed,
+      Max_InDegree = g_info_iter$max_indegree,
+      Total_Layers = g_info_iter$total_layers,
+      th_val = cfg$th_val,
+      alpha_prune = cfg$alpha_prune, 
+      eta_n = cfg$eta_n,             
+      theta_n = cfg$theta_n,         
+      tau_n = cfg$tau_n,             
+      k = cfg$k,
+      n_lin = if (cfg$func_type == "mix") data_obj$n_lin else NA_integer_,
+      n_cos = if (cfg$func_type == "mix") data_obj$n_cos else NA_integer_
+    )
+  }
+
+stopCluster(cl)
+
+total_end_time <- proc.time()
+total_elapsed <- total_end_time - total_start_time
+
+cat("\n========================================\n")
+cat("Simulation Finished!\n")
+cat("Total Elapsed Time:", round(total_elapsed[3], 2), "seconds (", 
+    round(total_elapsed[3]/60, 2), "minutes )\n")
+cat("========================================\n")
+
+file.nm = paste0('mix_6_4_Simulation_', sim_grid$today[1],
+                 '_', sim_grid$algo[1],
+                 # '_1_2_graph_type',
+                 '_graph_type', sim_grid$graph_type[1],
+                 '_', sim_grid$error_type[1], 
+                 '_', sim_grid$func_type[1],
+                 '_ALLn.csv')
+                 # sim_grid$n[1],'_n.csv')
+
+if (!is.null(results_df) && nrow(results_df) > 0) {
+  summary_df <- results_df %>%
+    group_by(n, p, graph_type, error_type, func_type, algo, alpha_prune, eta_n, theta_n, tau_n, k) %>%  
+    summarise(
+      Recovery_Rate = mean(Is_Recovered, na.rm = TRUE),
+      MCC_mean = mean(MCC, na.rm = TRUE),
+      HD_mean = mean(HD, na.rm = TRUE),
+      FP_mean = mean(FP, na.rm = TRUE),
+      FN_mean = mean(FN, na.rm = TRUE),
+      Precision_mean = mean(Precision, na.rm = TRUE),
+      Recall_mean = mean(Recall, na.rm = TRUE),
+      Time_mean = mean(Time, na.rm = TRUE),
+      Count = n(),
+      .groups = "drop"
+    ) %>%
+    arrange(desc(MCC_mean))
+  
+  print("=== Split Simulation Summary ===")
+  print(head(as.data.frame(summary_df), 15))
+  # write.csv(results_df, file.nm, row.names = FALSE)
+} else {
+  print("No results generated.")
+}
