@@ -12,7 +12,7 @@ The codebase implements the Top-Down Layering via Screened Residuals algorithm f
 - `01_data_generator.R`: Generates synthetic DAG topologies and additive noise data across linear, cosine, and mixed regimes.
 - `02_algorithms_split.R`: Implements the two-pass Top-Down Layering via Screened Residuals algorithm and split-sample permutation pruning.
 - `03_metrics.R`: Computes Hamming Distance, Precision, Recall, Matthews Correlation Coefficient, and Exact Recovery Rate.
-- `04_simulation.R`: Main driver script that sources the four files above and runs the Monte Carlo simulations.
+- `04_simulation_split.R`: Main driver script that sources the four files above and runs the Monte Carlo simulations.
 
 ## Requirements
 
